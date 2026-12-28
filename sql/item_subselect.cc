@@ -2020,6 +2020,34 @@ bool Item_in_subselect::single_value_transformer(THD *thd, Comp_creator *func,
     assert(only_item != nullptr);
     if ((subquery_is_nullable = only_item->is_nullable())) break;
   }
+
+  // MIN/MAX uses the subquery result's native ordering. A comparison between
+  // a string and a number can use numeric ordering instead.
+  const Item *right_expr =
+      *query_expr()->query_term()->types_iterator().begin();
+  const Item_result right_type = right_expr->result_type();
+  const bool is_set_operation = query_expr()->is_set_operation();
+  // A constant expression in a single query block has the same value in every
+  // row, so the choice of ordering does not affect its minimum or maximum.
+  const bool ordering_matters = is_set_operation || !right_expr->const_item();
+  bool skip_minmax =
+      ordering_matters && ((left_expr->result_type() == STRING_RESULT) !=
+                           (right_type == STRING_RESULT));
+  if (skip_minmax && is_set_operation) {
+    // IN-to-EXISTS compares each branch's expression before the set operation
+    // converts it to the common result type. Preserve the current plan when
+    // this would change the comparison type.
+    for (Query_block *sel = query_expr()->first_query_block(); sel != nullptr;
+         sel = sel->next_query_block()) {
+      const Item *branch_expr = sel->single_visible_field();
+      if (branch_expr->result_type() != right_type ||
+          branch_expr->data_type() != right_expr->data_type()) {
+        skip_minmax = false;
+        break;
+      }
+    }
+  }
+
   /*
     If this is an ALL/ANY single-value subquery predicate, try to rewrite
     it with a MIN/MAX subquery.
@@ -2031,21 +2059,24 @@ bool Item_in_subselect::single_value_transformer(THD *thd, Comp_creator *func,
     1. has a greater than/less than comparison operator, and
     2. is not correlated with the outer query, and
     3. UNKNOWN results are treated as FALSE, or can never be generated, and
-    4. is for a target engine that supports subqueries.
+    4. is for a target engine that supports subqueries, and
+    5. can use native MIN/MAX ordering, or relies on set-operation type
+       conversion for its comparison.
   */
   if (!func->eqne_op() &&                                        // 1
       !query_expr()->uncacheable &&                              // 2
       (ignore_unknown() ||                                       // 3
        (!left_expr->is_nullable() && !subquery_is_nullable)) &&  // 3
       thd->secondary_engine_optimization() !=                    // 4
-          Secondary_engine_optimization::SECONDARY) {            // 4
+          Secondary_engine_optimization::SECONDARY &&            // 4
+      !skip_minmax) {                                            // 5
     Query_block *select = query_expr()->first_query_block();
 
     Item_singlerow_subselect *subquery;
     Query_result_interceptor *new_result;
     bool all_predicate = subquery_type() == ALL_SUBQUERY;
 
-    if (!query_expr()->is_set_operation() && !select->is_explicitly_grouped() &&
+    if (!is_set_operation && !select->is_explicitly_grouped() &&
         select->having_cond() == nullptr &&
         // MIN/MAX(agg_or_window_func) would not be valid
         !select->with_sum_func && !select->has_windows() &&

@@ -1,0 +1,31 @@
+# Bug #119706: ALL/ANY must compare numeric strings numerically.
+CREATE TABLE t1 (a BIGINT NOT NULL);
+CREATE TABLE t2 (c VARCHAR(20));
+INSERT INTO t1 VALUES (2), (10);
+INSERT INTO t2 VALUES ('2'), ('10');
+SELECT a FROM t1 WHERE a > ALL (SELECT c FROM t2) ORDER BY a;
+a
+SELECT a FROM t1 WHERE a > ANY (SELECT c FROM t2) ORDER BY a;
+a
+10
+SELECT a FROM t1 WHERE a > ALL (SELECT c FROM t2 UNION ALL SELECT c FROM t2)
+ORDER BY a;
+a
+# ALL with a non-nullable projection can be rewritten to MAX.
+CREATE TABLE t3 (c VARCHAR(20) NOT NULL);
+INSERT INTO t3 SELECT c FROM t2;
+SELECT a, a >= ALL (SELECT c FROM t3) AS ge_all FROM t1 ORDER BY a;
+a	ge_all
+2	0
+10	1
+DROP TABLE t3;
+# A mixed-type UNION compares its numeric branch as a string result.
+INSERT INTO t1 VALUES (9007199254740993);
+SELECT a FROM t1 WHERE a > ANY
+(SELECT 9007199254740992 UNION ALL SELECT c FROM t2 WHERE FALSE) ORDER BY a;
+a
+# NULL still prevents ALL from returning TRUE.
+INSERT INTO t2 VALUES (NULL);
+SELECT a FROM t1 WHERE a > ALL (SELECT c FROM t2) ORDER BY a;
+a
+DROP TABLE t1, t2;
