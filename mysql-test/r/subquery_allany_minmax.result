@@ -78,3 +78,80 @@ SELECT d FROM t1 WHERE d > ANY (SELECT v FROM t2);
 d
 2024-05-01
 DROP TABLE t1, t2;
+# Negative TIME values have a different numeric and string order.
+CREATE TABLE t1 (a DECIMAL(8,2) NOT NULL);
+CREATE TABLE t2 (v TIME(2));
+INSERT INTO t1 VALUES (-130000), (-60000), (-10000);
+INSERT INTO t2 VALUES ('-12:00:00'), ('-02:00:00');
+SELECT a FROM t1 WHERE a > ALL (SELECT v FROM t2) ORDER BY a;
+a
+-10000.00
+SELECT a FROM t1 WHERE a > ANY (SELECT v FROM t2 UNION ALL SELECT v FROM t2)
+ORDER BY a;
+a
+-60000.00
+-10000.00
+DELETE FROM t1;
+DELETE FROM t2;
+INSERT INTO t1 VALUES (-60000.25);
+INSERT INTO t2 VALUES ('-06:00:00.20'), ('-06:00:00.50');
+SELECT a, a > ALL (SELECT v FROM t2) AS gt_all,
+a > ANY (SELECT v FROM t2) AS gt_any
+FROM t1;
+a	gt_all	gt_any
+-60000.25	0	1
+CREATE TABLE t3 (v VARCHAR(20) NOT NULL);
+INSERT INTO t3 VALUES ('-06:00:00.25');
+SET optimizer_switch = 'subquery_to_derived=on';
+SELECT v FROM t3 WHERE v > ALL (SELECT v FROM t2);
+v
+SELECT v FROM t3 WHERE v > ANY (SELECT v FROM t2);
+v
+-06:00:00.25
+SET optimizer_switch = @saved_optimizer_switch;
+INSERT INTO t2 VALUES (NULL);
+SELECT a, a < ALL (SELECT v FROM t2
+WHERE v IS NULL OR v = CAST('-06:00:00.20' AS TIME(2)))
+AS lt_all,
+a > ANY (SELECT v FROM t2) AS gt_any
+FROM t1;
+a	lt_all	gt_any
+-60000.25	NULL	1
+DROP TABLE t1, t2, t3;
+# A cacheable set is reused within an execution and rebuilt on EXECUTE.
+CREATE TABLE t1 (a INT NOT NULL);
+CREATE TABLE t2 (v VARCHAR(20) NOT NULL);
+INSERT INTO t1 VALUES (2), (5), (10), (11);
+INSERT INTO t2 VALUES ('2'), ('10');
+EXPLAIN ANALYZE FORMAT=TREE SELECT COUNT(*) FROM t1
+WHERE a > ALL (SELECT 0 UNION DISTINCT SELECT v FROM t2);
+EXPLAIN
+-> Aggregate: count(0)  (...) (actual rows=1 loops=1)
+    -> Filter: <not>(<in_optimizer>(t1.a,t1.a > all (select #2)))  (...) (actual rows=1 loops=1)
+        -> Table scan on t1  (...) (actual rows=4 loops=1)
+        -> Select #2 (subquery in condition; dependent)
+            -> Table scan on <union temporary>  (...) (actual rows=3 loops=4)
+                -> Union materialize with deduplication  (...) (actual rows=3 loops=1)
+                    -> Rows fetched before execution  (...) (actual rows=1 loops=1)
+                    -> Table scan on t2  (...) (actual rows=2 loops=1)
+
+PREPARE stmt FROM 'SELECT a FROM t1
+  WHERE a > ALL (SELECT 0 UNION DISTINCT SELECT v FROM t2) ORDER BY a';
+EXECUTE stmt;
+a
+11
+UPDATE t2 SET v = '3' WHERE v = '10';
+EXECUTE stmt;
+a
+5
+10
+11
+DEALLOCATE PREPARE stmt;
+# A correlated set must be rebuilt for the current outer row.
+UPDATE t2 SET v = '10' WHERE v = '3';
+SELECT a FROM t1 WHERE a > ALL
+(SELECT 0 UNION DISTINCT SELECT v FROM t2 WHERE v + 0 = a) ORDER BY a;
+a
+5
+11
+DROP TABLE t1, t2;

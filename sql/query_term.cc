@@ -35,6 +35,7 @@
 #include "sql/auth/auth_acls.h"
 #include "sql/field.h"
 #include "sql/item.h"
+#include "sql/item_subselect.h"
 
 #include "sql/join_optimizer/access_path.h"
 #include "sql/join_optimizer/cost_model.h"
@@ -330,18 +331,18 @@ bool Query_term_unary::prepare_query_term(
   @param dest     the destination temporary (materialized) table
   @param limit    If not HA_POS_ERROR, the maximum number of rows allowed in
                   the materialized table
+  @param rematerialize Whether to rebuild the table on each scan
   @return non-empty access path. If empty, this is an error
 */
 static AccessPath *add_materialized_access_path(
     THD *thd, Query_term *qt,
     Mem_root_array<MaterializePathParameters::Operand> &operands, TABLE *dest,
-    ha_rows limit = HA_POS_ERROR) {
+    ha_rows limit = HA_POS_ERROR, bool rematerialize = true) {
   AccessPath *path = qt->query_block()->join->root_access_path();
   path = NewMaterializeAccessPath(thd, std::move(operands),
                                   /*invalidators=*/nullptr, dest, path,
                                   /*cte=*/nullptr, /*unit=*/nullptr,
-                                  /*ref_slice=*/-1,
-                                  /*rematerialize=*/true, limit,
+                                  /*ref_slice=*/-1, rematerialize, limit,
                                   /*reject_multiple_rows=*/false);
   EstimateMaterializeCost(thd, path);
   return MoveCompositeIteratorsFromTablePath(thd, path, *qt->query_block());
@@ -809,8 +810,22 @@ AccessPath *Query_term_set_op::make_set_op_access_path(
         push_limit_down
             ? query_block()->get_limit(thd) + query_block()->get_offset(thd)
             : HA_POS_ERROR;
-    path =
-        add_materialized_access_path(thd, this, query_blocks, dest, max_rows);
+    bool rematerialize = true;
+    const Query_expression *qe = query_block()->master_query_expression();
+    if (qe->query_term() == this && qe->item != nullptr &&
+        (qe->item->subquery_type() == Item_subselect::ALL_SUBQUERY ||
+         qe->item->subquery_type() == Item_subselect::ANY_SUBQUERY)) {
+      const auto *subquery = down_cast<const Item_in_subselect *>(qe->item);
+      // The comparison is repeated for each left value. Its input can be
+      // reused if the set expression itself was cacheable before the rewrite.
+      if (subquery->strategy == Subquery_strategy::SUBQ_QUANTIFIED_COMPARISON &&
+          !subquery->dependent_before_in2exists() &&
+          (qe->uncacheable & ~UNCACHEABLE_DEPENDENT) == 0) {
+        rematerialize = false;
+      }
+    }
+    path = add_materialized_access_path(thd, this, query_blocks, dest, max_rows,
+                                        rematerialize);
     if (union_all_subpaths != nullptr) {
       AppendPathParameters param{path, nullptr};
       union_all_subpaths->push_back(param);

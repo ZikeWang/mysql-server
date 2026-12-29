@@ -176,6 +176,12 @@ static bool can_use_minmax_ordering(const Query_expression &query,
   // A constant in a single query block can only produce one distinct value.
   if (!query.is_set_operation() && right.const_item()) return true;
 
+  // Native TIME order is preserved by numeric conversion, but not by
+  // conversion to strings (for example, for negative times).
+  if (right.data_type() == MYSQL_TYPE_TIME)
+    return left.data_type() == MYSQL_TYPE_TIME ||
+           is_numeric_type(left.data_type());
+
   // Numeric and temporal values have their own ordering. String conversion
   // on the left does not change the ordering of numeric values on the right.
   if (right.result_type() != STRING_RESULT ||
@@ -1017,6 +1023,7 @@ class Query_result_max_min_subquery final : public Query_result_subquery {
   bool cmp_real();
   bool cmp_int();
   bool cmp_decimal();
+  bool cmp_time();
   bool cmp_str();
 };
 
@@ -1103,7 +1110,9 @@ bool Query_result_max_min_subquery::send_data(
           op = &Query_result_max_min_subquery::cmp_int;
           break;
         case STRING_RESULT:
-          op = &Query_result_max_min_subquery::cmp_str;
+          op = val_item->data_type() == MYSQL_TYPE_TIME
+                   ? &Query_result_max_min_subquery::cmp_time
+                   : &Query_result_max_min_subquery::cmp_str;
           break;
         case DECIMAL_RESULT:
           op = &Query_result_max_min_subquery::cmp_decimal;
@@ -1188,6 +1197,19 @@ bool Query_result_max_min_subquery::cmp_decimal() {
     return (ignore_nulls) ? !(cache->null_value) : !(maxmin->null_value);
   return (fmax) ? (my_decimal_cmp(cvalue, mvalue) > 0)
                 : (my_decimal_cmp(cvalue, mvalue) < 0);
+}
+
+/**
+  Compare two TIME values in temporal order, including fractional seconds.
+
+  @see Query_result_max_min_subquery::cmp_real()
+*/
+bool Query_result_max_min_subquery::cmp_time() {
+  Item *maxmin = down_cast<Item_singlerow_subselect *>(item)->element_index(0);
+  const longlong val1 = cache->int_sort_key(), val2 = maxmin->int_sort_key();
+  if (cache->null_value || maxmin->null_value)
+    return (ignore_nulls) ? !(cache->null_value) : !(maxmin->null_value);
+  return fmax ? val1 > val2 : val1 < val2;
 }
 
 /**

@@ -67,3 +67,56 @@ INSERT INTO t1 VALUES ('2024-05-01');
 INSERT INTO t2 VALUES ('2024-2-01'), ('2024-10-01');
 SELECT d FROM t1 WHERE d > ANY (SELECT v FROM t2);
 DROP TABLE t1, t2;
+
+--echo # Negative TIME values have a different numeric and string order.
+CREATE TABLE t1 (a DECIMAL(8,2) NOT NULL);
+CREATE TABLE t2 (v TIME(2));
+INSERT INTO t1 VALUES (-130000), (-60000), (-10000);
+INSERT INTO t2 VALUES ('-12:00:00'), ('-02:00:00');
+SELECT a FROM t1 WHERE a > ALL (SELECT v FROM t2) ORDER BY a;
+SELECT a FROM t1 WHERE a > ANY (SELECT v FROM t2 UNION ALL SELECT v FROM t2)
+ORDER BY a;
+
+DELETE FROM t1;
+DELETE FROM t2;
+INSERT INTO t1 VALUES (-60000.25);
+INSERT INTO t2 VALUES ('-06:00:00.20'), ('-06:00:00.50');
+SELECT a, a > ALL (SELECT v FROM t2) AS gt_all,
+          a > ANY (SELECT v FROM t2) AS gt_any
+FROM t1;
+
+CREATE TABLE t3 (v VARCHAR(20) NOT NULL);
+INSERT INTO t3 VALUES ('-06:00:00.25');
+SET optimizer_switch = 'subquery_to_derived=on';
+SELECT v FROM t3 WHERE v > ALL (SELECT v FROM t2);
+SELECT v FROM t3 WHERE v > ANY (SELECT v FROM t2);
+SET optimizer_switch = @saved_optimizer_switch;
+INSERT INTO t2 VALUES (NULL);
+SELECT a, a < ALL (SELECT v FROM t2
+                   WHERE v IS NULL OR v = CAST('-06:00:00.20' AS TIME(2)))
+          AS lt_all,
+          a > ANY (SELECT v FROM t2) AS gt_any
+FROM t1;
+DROP TABLE t1, t2, t3;
+
+--echo # A cacheable set is reused within an execution and rebuilt on EXECUTE.
+CREATE TABLE t1 (a INT NOT NULL);
+CREATE TABLE t2 (v VARCHAR(20) NOT NULL);
+INSERT INTO t1 VALUES (2), (5), (10), (11);
+INSERT INTO t2 VALUES ('2'), ('10');
+--source include/elide_costs.inc
+--replace_regex $elide_costs_and_time_and_row_estimate
+EXPLAIN ANALYZE FORMAT=TREE SELECT COUNT(*) FROM t1
+WHERE a > ALL (SELECT 0 UNION DISTINCT SELECT v FROM t2);
+PREPARE stmt FROM 'SELECT a FROM t1
+  WHERE a > ALL (SELECT 0 UNION DISTINCT SELECT v FROM t2) ORDER BY a';
+EXECUTE stmt;
+UPDATE t2 SET v = '3' WHERE v = '10';
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+--echo # A correlated set must be rebuilt for the current outer row.
+UPDATE t2 SET v = '10' WHERE v = '3';
+SELECT a FROM t1 WHERE a > ALL
+  (SELECT 0 UNION DISTINCT SELECT v FROM t2 WHERE v + 0 = a) ORDER BY a;
+DROP TABLE t1, t2;

@@ -527,12 +527,25 @@ static bool AddSubqueryPaths(const Item *item_arg, const char *source_text,
                      [path](const ExplainChild &existing) {
                        return existing.path == path;
                      })) {
+      // A quantified comparison can depend on the left operand even if
+      // the individual query blocks do not contain outer references.
+      const bool quantified_comparison =
+          (subquery->subquery_type() == Item_subselect::ALL_SUBQUERY ||
+           subquery->subquery_type() == Item_subselect::ANY_SUBQUERY) &&
+          down_cast<const Item_in_subselect *>(subquery)->strategy ==
+              Subquery_strategy::SUBQ_QUANTIFIED_COMPARISON;
+      const bool dependent =
+          quantified_comparison ? (qe->uncacheable & UNCACHEABLE_DEPENDENT) != 0
+                                : query_block->is_dependent();
+      const bool cacheable = quantified_comparison
+                                 ? qe->uncacheable == 0
+                                 : query_block->is_cacheable();
       char description[256];
-      if (query_block->is_dependent()) {
+      if (dependent) {
         snprintf(description, sizeof(description),
                  "Select #%d (subquery in %s; dependent)",
                  query_block->select_number, source_text);
-      } else if (!query_block->is_cacheable()) {
+      } else if (!cacheable) {
         snprintf(description, sizeof(description),
                  "Select #%d (subquery in %s; uncacheable)",
                  query_block->select_number, source_text);
@@ -547,9 +560,9 @@ static bool AddSubqueryPaths(const Item *item_arg, const char *source_text,
       error |= AddMemberToObject<Json_boolean>(child_obj, "subquery", true);
       error |= AddMemberToObject<Json_string>(child_obj, "subquery_location",
                                               source_text);
-      if (query_block->is_dependent())
+      if (dependent)
         error |= AddMemberToObject<Json_boolean>(child_obj, "dependent", true);
-      if (query_block->is_cacheable())
+      if (cacheable)
         error |= AddMemberToObject<Json_boolean>(child_obj, "cacheable", true);
 
       children->push_back(
