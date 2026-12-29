@@ -3843,7 +3843,10 @@ void CostingReceiver::ProposeAccessPathForIndex(
   OverflowBitset subsumed_sargable_join_predicates =
       ClearFilterPredicates(absorbed_predicates.subsumed(),
                             m_graph->num_filter_predicates, m_thd->mem_root);
+  const AccessPath base_path = *path;
   for (bool materialize_subqueries : {false, true}) {
+    // Each alternative starts without the other filter's startup cost.
+    *path = base_path;
     FunctionalDependencySet new_fd_set;
     ApplyPredicatesForBaseTable(
         node_idx, absorbed_predicates, materialize_subqueries,
@@ -4426,7 +4429,9 @@ void CostingReceiver::ProposeAccessPathForBaseTable(
     path->safe_for_rowid = AccessPath::UNSAFE;
   }
 
+  const AccessPath base_path = *path;
   for (bool materialize_subqueries : {false, true}) {
+    *path = base_path;
     FunctionalDependencySet new_fd_set;
     ApplyPredicatesForBaseTable(
         node_idx,

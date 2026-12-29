@@ -516,6 +516,15 @@ bool Query_expression::optimize(THD *thd, TABLE *materialize_destination,
   ha_rows estimated_rowcount = 0;
   double estimated_cost = 0.0;
 
+  Item_in_subselect *quantified_predicate = nullptr;
+  if (item != nullptr && item->uses_quantified_row_comparison() &&
+      thd->secondary_engine_optimization() !=
+          Secondary_engine_optimization::SECONDARY) {
+    auto *predicate = down_cast<Item_in_subselect *>(item);
+    if (predicate->can_reuse_quantified_rows())
+      quantified_predicate = predicate;
+  }
+
   if (query_result() != nullptr) query_result()->estimated_rowcount = 0;
 
   for (Query_block *query_block = first_query_block(); query_block != nullptr;
@@ -525,7 +534,12 @@ bool Query_expression::optimize(THD *thd, TABLE *materialize_destination,
     // LIMIT is required for optimization
     if (set_limit(thd, query_block)) return true; /* purecov: inspected */
 
-    if (query_block->optimize(thd, finalize_access_paths)) return true;
+    // Finalize window and other temporary table fields before building the
+    // copy lists for the cached output. This strategy has no alternate plan
+    // with IN-to-EXISTS predicates removed.
+    if (query_block->optimize(
+            thd, finalize_access_paths || quantified_predicate != nullptr))
+      return true;
 
     /*
       Accumulate estimated number of rows.
@@ -616,17 +630,11 @@ bool Query_expression::optimize(THD *thd, TABLE *materialize_destination,
   if (item != nullptr) {
     // A cacheable window or streaming set subquery only needs to produce its
     // output once. Materialized set operations already reuse their result.
-    if (m_root_access_path != nullptr &&
-        item->uses_quantified_row_comparison() &&
-        thd->secondary_engine_optimization() !=
-            Secondary_engine_optimization::SECONDARY &&
+    if (m_root_access_path != nullptr && quantified_predicate != nullptr &&
         needs_quantified_row_cache(*this)) {
-      auto *predicate = down_cast<Item_in_subselect *>(item);
-      if (predicate->can_reuse_quantified_rows()) {
-        m_root_access_path =
-            predicate->materialize_quantified_rows(thd, m_root_access_path);
-        if (m_root_access_path == nullptr) return true;
-      }
+      m_root_access_path = quantified_predicate->materialize_quantified_rows(
+          thd, m_root_access_path);
+      if (m_root_access_path == nullptr) return true;
     }
 
     // If we're part of an IN subquery, the containing engine may want to

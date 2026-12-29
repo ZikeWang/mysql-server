@@ -1121,6 +1121,7 @@ AccessPath *Query_result_quantified_subquery::materialize_output(
       /*cte=*/nullptr, /*unit=*/nullptr, /*ref_slice=*/-1,
       /*rematerialize=*/false, HA_POS_ERROR, /*reject_multiple_rows=*/false);
   EstimateMaterializeCost(thd, path);
+  path->set_init_once_cost(path->init_cost());
   return path;
 }
 
@@ -3202,6 +3203,12 @@ std::optional<ContainedSubquery> Item_in_subselect::get_contained_subquery(
     // not been optimized here. Since this is a rare case, we'll just
     // skip it and assign it zero cost.
     return std::nullopt;
+  }
+
+  if (can_reuse_quantified_rows() &&
+      current_thd->secondary_engine_optimization() !=
+          Secondary_engine_optimization::SECONDARY) {
+    return ContainedSubquery{path, ContainedSubquery::Strategy::kCachedRows, 0};
   }
 
   const bool materializable =

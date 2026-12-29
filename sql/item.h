@@ -885,7 +885,10 @@ struct ContainedSubquery {
        "SELECT * FROM tab WHERE field = <independent single-row subquery>".
        (This corresponds to the Item_singlerow_subselect class.)
     */
-    kIndependentSingleRow
+    kIndependentSingleRow,
+
+    /// Independent rows are materialized once and compared on each scan.
+    kCachedRows
   };
 
   /// The root path of the subquery.

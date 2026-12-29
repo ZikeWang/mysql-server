@@ -754,6 +754,18 @@ void AddCost(THD *thd, const ContainedSubquery &subquery, double num_rows,
       cost->init_cost_if_not_materialized += subquery.path->cost();
       break;
 
+    case ContainedSubquery::Strategy::kCachedRows: {
+      if (num_rows <= 0.0) break;
+      const double build_cost = subquery.path->init_once_cost();
+      const double scan_cost = num_rows * subquery.path->rescan_cost();
+      // The comparison uses the same cached rows in either filter strategy.
+      cost->cost_if_not_materialized += build_cost + scan_cost;
+      cost->init_cost_if_not_materialized += build_cost;
+      cost->cost_if_materialized += scan_cost;
+      cost->cost_to_materialize += build_cost;
+      break;
+    }
+
     default:
       assert(false);
   }

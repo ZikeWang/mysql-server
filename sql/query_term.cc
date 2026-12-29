@@ -338,14 +338,24 @@ static AccessPath *add_materialized_access_path(
     THD *thd, Query_term *qt,
     Mem_root_array<MaterializePathParameters::Operand> &operands, TABLE *dest,
     ha_rows limit = HA_POS_ERROR, bool rematerialize = true) {
-  AccessPath *path = qt->query_block()->join->root_access_path();
-  path = NewMaterializeAccessPath(thd, std::move(operands),
-                                  /*invalidators=*/nullptr, dest, path,
-                                  /*cte=*/nullptr, /*unit=*/nullptr,
-                                  /*ref_slice=*/-1, rematerialize, limit,
-                                  /*reject_multiple_rows=*/false);
-  EstimateMaterializeCost(thd, path);
-  return MoveCompositeIteratorsFromTablePath(thd, path, *qt->query_block());
+  AccessPath *materialize = NewMaterializeAccessPath(
+      thd, std::move(operands), /*invalidators=*/nullptr, dest,
+      qt->query_block()->join->root_access_path(), /*cte=*/nullptr,
+      /*unit=*/nullptr, /*ref_slice=*/-1, rematerialize, limit,
+      /*reject_multiple_rows=*/false);
+  EstimateMaterializeCost(thd, materialize);
+  AccessPath *path =
+      MoveCompositeIteratorsFromTablePath(thd, materialize, *qt->query_block());
+  if (!rematerialize && path->type != AccessPath::ZERO_ROWS) {
+    // The build is paid once. Operators moved above it, such as a sort,
+    // remain part of the cost of scanning the cached rows.
+    if (path != materialize && !thd->lex->is_explain())
+      EstimateMaterializeCost(thd, materialize);
+    materialize->set_init_once_cost(materialize->init_cost());
+    path->set_init_once_cost(
+        std::min(path->init_cost(), materialize->init_cost()));
+  }
+  return path;
 }
 
 AccessPath *Query_term_unary::make_set_op_access_path(

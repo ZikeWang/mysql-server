@@ -1,3 +1,24 @@
+# The right-hand materialization cost is charged once per statement.
+CREATE TABLE t1 (a INT NOT NULL) ENGINE=MEMORY;
+CREATE TABLE t2 (v VARCHAR(20) NOT NULL);
+INSERT INTO t1 VALUES (20), (20), (20), (20), (20), (20), (20), (20);
+INSERT INTO t2 VALUES ('2'), ('10');
+EXPLAIN FORMAT=JSON INTO @plan SELECT a FROM t1
+WHERE a > ANY (SELECT 0 UNION ALL SELECT v FROM t2);
+SET @first_filter_cost = JSON_EXTRACT(@plan, '$.query_plan.estimated_total_cost') -
+JSON_EXTRACT(@plan, '$.query_plan.inputs[0].estimated_total_cost');
+SET @build_cost = JSON_EXTRACT(@plan,
+'$.query_plan.inputs[1].inputs[0].estimated_total_cost');
+INSERT INTO t1 SELECT a FROM t1;
+EXPLAIN FORMAT=JSON INTO @plan SELECT a FROM t1
+WHERE a > ANY (SELECT 0 UNION ALL SELECT v FROM t2);
+SET @filter_cost = JSON_EXTRACT(@plan, '$.query_plan.estimated_total_cost') -
+JSON_EXTRACT(@plan, '$.query_plan.inputs[0].estimated_total_cost');
+SELECT ABS(2 * @first_filter_cost - @filter_cost - @build_cost) < 0.001
+AS build_cost_charged_once;
+build_cost_charged_once
+1
+DROP TABLE t1, t2;
 WL#13052: Transform table subqueries using derived tables
 CREATE TABLE it
 (pk    INTEGER PRIMARY KEY,
