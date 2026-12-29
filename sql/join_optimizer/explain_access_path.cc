@@ -530,10 +530,7 @@ static bool AddSubqueryPaths(const Item *item_arg, const char *source_text,
       // A quantified comparison can depend on the left operand even if
       // the individual query blocks do not contain outer references.
       const bool quantified_comparison =
-          (subquery->subquery_type() == Item_subselect::ALL_SUBQUERY ||
-           subquery->subquery_type() == Item_subselect::ANY_SUBQUERY) &&
-          down_cast<const Item_in_subselect *>(subquery)->strategy ==
-              Subquery_strategy::SUBQ_QUANTIFIED_COMPARISON;
+          subquery->uses_quantified_row_comparison();
       const bool dependent =
           quantified_comparison ? (qe->uncacheable & UNCACHEABLE_DEPENDENT) != 0
                                 : query_block->is_dependent();

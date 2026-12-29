@@ -135,9 +135,73 @@ EXPLAIN
                     -> Rows fetched before execution  (...) (actual rows=1 loops=1)
                     -> Table scan on t2  (...) (actual rows=2 loops=1)
 
+# Independent streaming and window inputs are evaluated once.
+EXPLAIN ANALYZE FORMAT=TREE SELECT COUNT(*) FROM t1
+WHERE a > ANY (SELECT 0 UNION ALL SELECT v FROM t2);
+EXPLAIN
+-> Aggregate: count(0)  (...) (actual rows=1 loops=1)
+    -> Filter: <nop>(<in_optimizer>(t1.a,t1.a > any (select #2)))  (...) (actual rows=4 loops=1)
+        -> Table scan on t1  (...) (actual rows=4 loops=1)
+        -> Select #2 (subquery in condition; dependent)
+            -> Table scan on <quantified subquery>  (...) (actual rows=1 loops=4)
+                -> Materialize  (...) (actual rows=3 loops=1)
+                    -> Append  (...) (actual rows=3 loops=1)
+                        -> Stream results  (...) (actual rows=1 loops=1)
+                            -> Rows fetched before execution  (...) (actual rows=1 loops=1)
+                        -> Stream results  (...) (actual rows=2 loops=1)
+                            -> Table scan on t2  (...) (actual rows=2 loops=1)
+
+EXPLAIN ANALYZE FORMAT=TREE SELECT COUNT(*) FROM t1
+WHERE a > ANY (SELECT FIRST_VALUE(v) OVER (ORDER BY v) FROM t2);
+EXPLAIN
+-> Aggregate: count(0)  (...) (actual rows=1 loops=1)
+    -> Filter: <nop>(<in_optimizer>(t1.a,t1.a > any (select #2)))  (...) (actual rows=1 loops=1)
+        -> Table scan on t1  (...) (actual rows=4 loops=1)
+        -> Select #2 (subquery in condition; dependent)
+            -> Table scan on <quantified subquery>  (...) (actual rows=1.75 loops=4)
+                -> Materialize  (...) (actual rows=2 loops=1)
+                    -> Window aggregate with buffering: first_value(t2.v) OVER (ORDER BY t2.v )   (...) (actual rows=2 loops=1)
+                        -> Sort: t2.v  (...) (actual rows=2 loops=1)
+                            -> Table scan on t2  (...) (actual rows=2 loops=1)
+
+SELECT a, a > ANY (SELECT LEAD(v) OVER (ORDER BY v) FROM t2) AS gt_any
+FROM t1 ORDER BY a;
+a	gt_any
+2	NULL
+5	1
+10	1
+11	1
+# Repeated scans of INTERSECT ALL keep its duplicate counts.
+SELECT a, 11 - a > ANY
+((SELECT v FROM t2 UNION ALL SELECT v FROM t2)
+INTERSECT ALL
+(SELECT v FROM t2 UNION ALL SELECT v FROM t2)) AS gt_any
+FROM t1 ORDER BY a;
+a	gt_any
+2	1
+5	1
+10	0
+11	0
+# The comparison is dependent in the legacy JSON plan as well.
+SET @saved_explain_json_format_version = @@explain_json_format_version;
+SET explain_json_format_version = 1;
+EXPLAIN FORMAT=JSON INTO @plan SELECT COUNT(*) FROM t1
+WHERE a > ANY (SELECT 0 UNION ALL SELECT v FROM t2);
+SELECT JSON_EXTRACT(@plan, '$.query_block.table.attached_subqueries[0].dependent')
+AS dependent,
+JSON_EXTRACT(@plan, '$.query_block.table.attached_subqueries[0].cacheable')
+AS cacheable;
+dependent	cacheable
+true	false
+SET explain_json_format_version = @saved_explain_json_format_version;
 PREPARE stmt FROM 'SELECT a FROM t1
   WHERE a > ALL (SELECT 0 UNION DISTINCT SELECT v FROM t2) ORDER BY a';
+PREPARE stmt_streaming FROM 'SELECT a FROM t1
+  WHERE a > ALL (SELECT 0 UNION ALL SELECT v FROM t2) ORDER BY a';
 EXECUTE stmt;
+a
+11
+EXECUTE stmt_streaming;
 a
 11
 UPDATE t2 SET v = '3' WHERE v = '10';
@@ -146,11 +210,22 @@ a
 5
 10
 11
+EXECUTE stmt_streaming;
+a
+5
+10
+11
 DEALLOCATE PREPARE stmt;
+DEALLOCATE PREPARE stmt_streaming;
 # A correlated set must be rebuilt for the current outer row.
 UPDATE t2 SET v = '10' WHERE v = '3';
 SELECT a FROM t1 WHERE a > ALL
 (SELECT 0 UNION DISTINCT SELECT v FROM t2 WHERE v + 0 = a) ORDER BY a;
+a
+5
+11
+SELECT a FROM t1 WHERE a > ALL
+(SELECT 0 UNION ALL SELECT v FROM t2 WHERE v + 0 = a) ORDER BY a;
 a
 5
 11

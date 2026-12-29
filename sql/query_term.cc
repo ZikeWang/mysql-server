@@ -810,22 +810,13 @@ AccessPath *Query_term_set_op::make_set_op_access_path(
         push_limit_down
             ? query_block()->get_limit(thd) + query_block()->get_offset(thd)
             : HA_POS_ERROR;
-    bool rematerialize = true;
     const Query_expression *qe = query_block()->master_query_expression();
-    if (qe->query_term() == this && qe->item != nullptr &&
-        (qe->item->subquery_type() == Item_subselect::ALL_SUBQUERY ||
-         qe->item->subquery_type() == Item_subselect::ANY_SUBQUERY)) {
-      const auto *subquery = down_cast<const Item_in_subselect *>(qe->item);
-      // The comparison is repeated for each left value. Its input can be
-      // reused if the set expression itself was cacheable before the rewrite.
-      if (subquery->strategy == Subquery_strategy::SUBQ_QUANTIFIED_COMPARISON &&
-          !subquery->dependent_before_in2exists() &&
-          (qe->uncacheable & ~UNCACHEABLE_DEPENDENT) == 0) {
-        rematerialize = false;
-      }
-    }
+    const bool reuse = qe->query_term() == this && qe->item != nullptr &&
+                       qe->item->uses_quantified_row_comparison() &&
+                       down_cast<const Item_in_subselect *>(qe->item)
+                           ->can_reuse_quantified_rows();
     path = add_materialized_access_path(thd, this, query_blocks, dest, max_rows,
-                                        rematerialize);
+                                        /*rematerialize=*/!reuse);
     if (union_all_subpaths != nullptr) {
       AppendPathParameters param{path, nullptr};
       union_all_subpaths->push_back(param);

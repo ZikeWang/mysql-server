@@ -501,6 +501,11 @@ static bool use_iterator(TABLE *materialize_destination,
   return false;
 }
 
+static bool needs_quantified_row_cache(const Query_expression &unit) {
+  return unit.is_simple() || unit.query_term()->term_type() == QT_UNARY ||
+         !unit.set_operation()->is_materialized();
+}
+
 bool Query_expression::optimize(THD *thd, TABLE *materialize_destination,
                                 bool finalize_access_paths) {
   DBUG_TRACE;
@@ -609,6 +614,21 @@ bool Query_expression::optimize(THD *thd, TABLE *materialize_destination,
   set_optimized();  // All query blocks optimized, update the state
 
   if (item != nullptr) {
+    // A cacheable window or streaming set subquery only needs to produce its
+    // output once. Materialized set operations already reuse their result.
+    if (m_root_access_path != nullptr &&
+        item->uses_quantified_row_comparison() &&
+        thd->secondary_engine_optimization() !=
+            Secondary_engine_optimization::SECONDARY &&
+        needs_quantified_row_cache(*this)) {
+      auto *predicate = down_cast<Item_in_subselect *>(item);
+      if (predicate->can_reuse_quantified_rows()) {
+        m_root_access_path =
+            predicate->materialize_quantified_rows(thd, m_root_access_path);
+        if (m_root_access_path == nullptr) return true;
+      }
+    }
+
     // If we're part of an IN subquery, the containing engine may want to
     // add its own iterators on top, e.g. to materialize us.
     //
@@ -1147,6 +1167,17 @@ bool Query_expression::ExecuteIteratorQuery(THD *thd) {
 
   thd->get_stmt_da()->reset_current_row_for_condition();
 
+  const Item_in_subselect *quantified_predicate =
+      item != nullptr && item->uses_quantified_row_comparison() &&
+              thd->secondary_engine_optimization() !=
+                  Secondary_engine_optimization::SECONDARY
+          ? down_cast<const Item_in_subselect *>(item)
+          : nullptr;
+  const bool scan_cached_rows =
+      quantified_predicate != nullptr &&
+      quantified_predicate->can_reuse_quantified_rows() &&
+      needs_quantified_row_cache(*this);
+
   {
     auto join_cleanup = create_scope_guard([this, thd] {
       for (Query_block *sl = first_query_block(); sl;
@@ -1189,6 +1220,12 @@ bool Query_expression::ExecuteIteratorQuery(THD *thd) {
 
       DBUG_EXECUTE_IF("simulate_partial_result_set_scenario",
                       my_error(ER_UNKNOWN_ERROR, MYF(0)););
+
+      // The output cache uses a regular table scan that can restart here.
+      // A set-operation scan may retain a duplicate counter until EOF.
+      if (scan_cached_rows &&
+          quantified_predicate->quantified_result_is_decided())
+        break;
     }
 
     // NOTE: join_cleanup must be done before we send EOF, so that we get the

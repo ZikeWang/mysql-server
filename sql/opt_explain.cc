@@ -783,12 +783,19 @@ bool Explain::explain_id() {
 bool Explain::explain_select_type() {
   // ignore top-level Query_blockes
   // Elaborate only when plan is ready
-  if (query_block->master_query_expression()->outer_query_block() &&
-      query_block->join &&
+  const Query_expression *unit = query_block->master_query_expression();
+  if (unit->outer_query_block() && query_block->join &&
       query_block->join->get_plan_state() != JOIN::NO_PLAN) {
-    fmt->entry()->is_dependent = query_block->is_dependent();
+    const bool quantified_comparison =
+        query_block == unit->first_query_block() && unit->item != nullptr &&
+        unit->item->uses_quantified_row_comparison();
+    fmt->entry()->is_dependent =
+        quantified_comparison ? (unit->uncacheable & UNCACHEABLE_DEPENDENT) != 0
+                              : query_block->is_dependent();
     if (query_block->type() != enum_explain_type::EXPLAIN_DERIVED)
-      fmt->entry()->is_cacheable = query_block->is_cacheable();
+      fmt->entry()->is_cacheable = quantified_comparison
+                                       ? unit->uncacheable == 0
+                                       : query_block->is_cacheable();
   }
   fmt->entry()->col_select_type.set(query_block->type());
   return false;

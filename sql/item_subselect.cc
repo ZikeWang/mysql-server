@@ -1065,13 +1065,18 @@ class Query_result_quantified_subquery final : public Query_result_subquery {
     return false;
   }
 
+  AccessPath *materialize_output(THD *thd, AccessPath *input);
+  void cleanup() override;
+
   bool send_data(THD *thd, const mem_root_deque<Item *> &items) override {
     auto *predicate = down_cast<Item_in_subselect *>(item);
     // After a match for ANY (or a counterexample for ALL), further
     // comparisons cannot change the result.
     if (predicate->m_value) return false;
     Item *right_type = m_right_value;
-    m_right_value = *VisibleFields(items).begin();
+    m_right_value = m_materialized_value != nullptr
+                        ? m_materialized_value
+                        : *VisibleFields(items).begin();
     const bool matched = m_comparison->val_bool();
     m_right_value = right_type;
     if (thd->is_error()) return true;
@@ -1081,9 +1086,77 @@ class Query_result_quantified_subquery final : public Query_result_subquery {
   }
 
  private:
+  Query_result_union m_materialized_rows;
+  Item *m_materialized_value{nullptr};
   Item *m_comparison{nullptr};
   Item *m_right_value;
 };
+
+AccessPath *Query_result_quantified_subquery::materialize_output(
+    THD *thd, AccessPath *input) {
+  Query_expression *unit = item->query_expr();
+  if (m_materialized_rows.create_result_table(
+          thd, *unit->get_unit_column_types(), /*is_distinct=*/false,
+          TMP_TABLE_ALL_COLUMNS, "<quantified subquery>",
+          /*create_table=*/false)) {
+    return nullptr;
+  }
+
+  TABLE *table = m_materialized_rows.table;
+  m_materialized_value =
+      new (thd->mem_root) Item_field(*table->visible_field_ptr());
+  auto *copy_param = new (thd->mem_root) Temp_table_param;
+  if (m_materialized_value == nullptr || copy_param == nullptr) return nullptr;
+
+  ConvertItemsToCopy(*unit->get_field_list(), table->visible_field_ptr(),
+                     copy_param);
+  Query_block *first = unit->first_query_block();
+  AccessPath *path = NewMaterializeAccessPath(
+      thd,
+      SingleMaterializeQueryBlock(thd, input, first->select_number,
+                                  unit->is_simple() ? first->join : nullptr,
+                                  /*copy_items=*/true, copy_param),
+      /*invalidators=*/nullptr, table,
+      NewTableScanAccessPath(thd, table, /*count_examined_rows=*/false),
+      /*cte=*/nullptr, /*unit=*/nullptr, /*ref_slice=*/-1,
+      /*rematerialize=*/false, HA_POS_ERROR, /*reject_multiple_rows=*/false);
+  EstimateMaterializeCost(thd, path);
+  return path;
+}
+
+void Query_result_quantified_subquery::cleanup() {
+  TABLE *table = m_materialized_rows.table;
+  if (table == nullptr) return;
+  if (item->query_expr()->cleaned == Query_expression::UC_CLEAN) {
+    close_tmp_table(table);
+    free_tmp_table(table);
+    m_materialized_rows.table = nullptr;
+    m_materialized_value = nullptr;
+  } else {
+    m_materialized_rows.cleanup();
+  }
+}
+
+bool Item_subselect::uses_quantified_row_comparison() const {
+  return (subquery_type() == ALL_SUBQUERY || subquery_type() == ANY_SUBQUERY) &&
+         down_cast<const Item_in_subselect *>(this)->strategy ==
+             Subquery_strategy::SUBQ_QUANTIFIED_COMPARISON;
+}
+
+bool Item_in_subselect::can_reuse_quantified_rows() const {
+  // Only the comparison depends on the left operand. The subquery itself
+  // must have no outer references, volatility or side effects.
+  return strategy == Subquery_strategy::SUBQ_QUANTIFIED_COMPARISON &&
+         query_expr()->uncacheable == UNCACHEABLE_DEPENDENT &&
+         !dependent_before_in2exists();
+}
+
+AccessPath *Item_in_subselect::materialize_quantified_rows(THD *thd,
+                                                           AccessPath *path) {
+  assert(can_reuse_quantified_rows());
+  return down_cast<Query_result_quantified_subquery *>(m_query_result)
+      ->materialize_output(thd, path);
+}
 
 bool Query_result_max_min_subquery::send_data(
     THD *, const mem_root_deque<Item *> &items) {

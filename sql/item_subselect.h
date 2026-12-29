@@ -134,6 +134,9 @@ class Item_subselect : public Item_result_field {
 
   virtual Subquery_type subquery_type() const = 0;
 
+  /// Whether ALL/ANY is evaluated against the subquery's output rows.
+  bool uses_quantified_row_comparison() const;
+
   /**
     @returns whether this subquery is a single column scalar subquery.
              (Note that scalar and row subqueries are both represented as
@@ -682,6 +685,9 @@ class Item_in_subselect : public Item_exists_subselect {
      last steps of this transformation.
   */
   bool finalize_materialization_transform(THD *thd, JOIN *join);
+  bool can_reuse_quantified_rows() const;
+  AccessPath *materialize_quantified_rows(THD *thd, AccessPath *path);
+  bool quantified_result_is_decided() const { return m_value; }
   AccessPath *root_access_path() const override;
   std::optional<ContainedSubquery> get_contained_subquery(
       const Query_block *outer_query_block) override;
