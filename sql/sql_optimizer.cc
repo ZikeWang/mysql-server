@@ -11321,6 +11321,8 @@ bool JOIN::decide_subquery_strategy() {
     return true;
 
   switch (chosen_method) {
+    case Subquery_strategy::SUBQ_QUANTIFIED_COMPARISON:
+      return false;
     case Subquery_strategy::SUBQ_EXISTS:
       if (query_block->m_windows.elements > 0)  // grep for WL#10431
       {

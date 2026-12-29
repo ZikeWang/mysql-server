@@ -451,6 +451,8 @@ enum class Subquery_strategy : int {
   DERIVED_TABLE,
   /// Evaluate as EXISTS subquery (possibly after rewriting from another type)
   SUBQ_EXISTS,
+  /// Compare rows after the subquery produces its result.
+  SUBQ_QUANTIFIED_COMPARISON,
   /// Subquery materialization (HASH_SJ_ENGINE)
   SUBQ_MATERIALIZATION,
   /// Subquery has been deleted, probably because it was always false
@@ -703,6 +705,7 @@ class Item_in_subselect : public Item_exists_subselect {
   friend class Item_ref_null_helper;
   friend class Item_is_not_null_test;
   friend class Item_in_optimizer;
+  friend class Query_result_quantified_subquery;
   friend class subselect_indexsubquery_engine;
   friend class subselect_hash_sj_engine;
 

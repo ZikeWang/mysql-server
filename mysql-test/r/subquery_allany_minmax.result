@@ -8,7 +8,19 @@ a
 SELECT a FROM t1 WHERE a > ANY (SELECT c FROM t2) ORDER BY a;
 a
 10
+# The derived-table rewrite must use the same ordering check.
+SET @saved_optimizer_switch = @@optimizer_switch;
+SET optimizer_switch = 'subquery_to_derived=on';
+SELECT a FROM t1 WHERE a > ALL (SELECT c FROM t2) ORDER BY a;
+a
+SELECT a FROM t1 WHERE a > ANY (SELECT c FROM t2) ORDER BY a;
+a
+10
+SET optimizer_switch = @saved_optimizer_switch;
 SELECT a FROM t1 WHERE a > ALL (SELECT c FROM t2 UNION ALL SELECT c FROM t2)
+ORDER BY a;
+a
+SELECT a FROM t1 WHERE a > ALL (SELECT 2 UNION ALL SELECT c FROM t2)
 ORDER BY a;
 a
 # ALL with a non-nullable projection can be rewritten to MAX.
@@ -28,4 +40,41 @@ a
 INSERT INTO t2 VALUES (NULL);
 SELECT a FROM t1 WHERE a > ALL (SELECT c FROM t2) ORDER BY a;
 a
+SELECT a, NULLIF(a, 10) > ALL (SELECT c FROM t2 UNION ALL SELECT c FROM t2)
+AS gt_all FROM t1 ORDER BY a;
+a	gt_all
+2	0
+10	NULL
+9007199254740993	NULL
+DROP TABLE t1, t2;
+# EXCEPT removes equal strings before numeric comparison.
+CREATE TABLE t1 (a DOUBLE NOT NULL);
+CREATE TABLE t2 (c VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci
+NOT NULL);
+CREATE TABLE t3 LIKE t2;
+INSERT INTO t1 VALUES (0.5);
+INSERT INTO t2 VALUES (_utf8mb4 X'EFBC91');
+INSERT INTO t3 VALUES ('1');
+SELECT a, a > ANY (SELECT c FROM t2 EXCEPT SELECT c FROM t3) AS gt_any,
+a > ALL (SELECT c FROM t2 EXCEPT SELECT c FROM t3) AS gt_all
+FROM t1;
+a	gt_any	gt_all
+0.5	0	1
+DROP TABLE t1, t2, t3;
+# Bug#122346: The comparison uses binary order.
+CREATE TABLE t1 (v VARBINARY(20));
+CREATE TABLE t2 (v VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci);
+INSERT INTO t1 VALUES ('E');
+INSERT INTO t2 VALUES ('a'), ('E');
+SELECT HEX(v) FROM t1 WHERE v < ALL (SELECT v FROM t2);
+HEX(v)
+DROP TABLE t1, t2;
+# Date comparison can order noncanonical strings differently.
+CREATE TABLE t1 (d DATE NOT NULL);
+CREATE TABLE t2 (v VARCHAR(20) NOT NULL);
+INSERT INTO t1 VALUES ('2024-05-01');
+INSERT INTO t2 VALUES ('2024-2-01'), ('2024-10-01');
+SELECT d FROM t1 WHERE d > ANY (SELECT v FROM t2);
+d
+2024-05-01
 DROP TABLE t1, t2;

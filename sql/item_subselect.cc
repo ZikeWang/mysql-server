@@ -167,6 +167,35 @@ static Item_bool_func *new_comparison_func(const POS &pos, Comp_creator *func,
   return comp;
 }
 
+/**
+  Check whether the native ordering of the subquery value can be used to
+  select an extremum for a quantified comparison.
+*/
+static bool can_use_minmax_ordering(const Query_expression &query,
+                                    const Item &left, const Item &right) {
+  // A constant in a single query block can only produce one distinct value.
+  if (!query.is_set_operation() && right.const_item()) return true;
+
+  // Numeric and temporal values have their own ordering. String conversion
+  // on the left does not change the ordering of numeric values on the right.
+  if (right.result_type() != STRING_RESULT ||
+      !is_string_type(right.data_type()) ||
+      right.data_type() == MYSQL_TYPE_JSON) {
+    return true;
+  }
+
+  // A string may be compared as a number, date or JSON value, or use the
+  // collation negotiated for the comparison instead of its own collation.
+  if (left.result_type() != STRING_RESULT || left.is_temporal_with_date() ||
+      left.data_type() == MYSQL_TYPE_JSON) {
+    return false;
+  }
+  DTCollation comparison_collation = left.collation;
+  DTCollation right_collation = right.collation;
+  return !comparison_collation.aggregate(right_collation, MY_COLL_CMP_CONV) &&
+         comparison_collation.collation == right.collation.collation;
+}
+
 void Item_subselect::bind(Query_expression *qe) {
   m_query_expr = qe;
   Query_block *outer = query_expr()->outer_query_block();
@@ -996,6 +1025,59 @@ void Query_result_max_min_subquery::cleanup() {
   cache = nullptr;
 }
 
+class Item_quantified_output_ref final : public Item_ref {
+ public:
+  using Item_ref::Item_ref;
+  // The value is available only while a subquery output row is being read.
+  table_map used_tables() const override { return RAND_TABLE_BIT; }
+};
+
+/** Compare each output row of a quantified subquery after set operations. */
+class Query_result_quantified_subquery final : public Query_result_subquery {
+ public:
+  Query_result_quantified_subquery(Item_in_subselect *item, Item *right_type)
+      : Query_result_subquery(item), m_right_value(right_type) {}
+
+  bool setup_comparison(THD *thd, const POS &pos, Comp_creator *func,
+                        Item_cache *left_value) {
+    // Resolve the comparator using the output type, but read the row's
+    // actual Item at execution so conversions use its normal diagnostics.
+    auto *right_ref = new (thd->mem_root) Item_quantified_output_ref(
+        &item->query_expr()->first_query_block()->context, &m_right_value,
+        "quantified subquery value");
+    if (right_ref == nullptr) return true;
+    m_comparison = new_comparison_func(
+        pos, func, left_value, right_ref,
+        item->subquery_type() == Item_subselect::ALL_SUBQUERY);
+    return m_comparison == nullptr ||
+           m_comparison->fix_fields(thd, &m_comparison);
+  }
+
+  bool start_execution(THD *) override {
+    item->reset();
+    return false;
+  }
+
+  bool send_data(THD *thd, const mem_root_deque<Item *> &items) override {
+    auto *predicate = down_cast<Item_in_subselect *>(item);
+    // After a match for ANY (or a counterexample for ALL), further
+    // comparisons cannot change the result.
+    if (predicate->m_value) return false;
+    Item *right_type = m_right_value;
+    m_right_value = *VisibleFields(items).begin();
+    const bool matched = m_comparison->val_bool();
+    m_right_value = right_type;
+    if (thd->is_error()) return true;
+    predicate->m_was_null |= m_comparison->null_value;
+    predicate->m_value = matched && !m_comparison->null_value;
+    return false;
+  }
+
+ private:
+  Item *m_comparison{nullptr};
+  Item *m_right_value;
+};
+
 bool Query_result_max_min_subquery::send_data(
     THD *, const mem_root_deque<Item *> &items) {
   DBUG_TRACE;
@@ -1790,6 +1872,7 @@ bool Item_exists_subselect::is_derived_candidate(THD *thd) const {
          ROW(derived.col1,derived.col2), which would complicate code.
      10. Certain other subquery transformations, incompatible with this one,
          have not been done.
+     11. The MIN/MAX ordering agrees with the quantified comparison.
   */
   if ((subquery_type() == Item_subselect::ANY_SUBQUERY ||            //  0
        subquery_type() == Item_subselect::ALL_SUBQUERY) &&           //  0
@@ -1804,7 +1887,10 @@ bool Item_exists_subselect::is_derived_candidate(THD *thd) const {
       !left_expr->is_non_deterministic() &&                          //  8
       !(left_expr->type() == Item::SUBQUERY_ITEM &&                  //  9
         left_expr->cols() > 1) &&                                    //  9
-      !thd->lex->m_subquery_to_derived_is_impossible) {              // 10
+      !thd->lex->m_subquery_to_derived_is_impossible &&              // 10
+      inner->single_visible_field() != nullptr &&                    // 11
+      can_use_minmax_ordering(*query_expr(), *left_expr,             // 11
+                              *inner->single_visible_field())) {     // 11
     return true;
   }
 
@@ -2021,32 +2107,11 @@ bool Item_in_subselect::single_value_transformer(THD *thd, Comp_creator *func,
     if ((subquery_is_nullable = only_item->is_nullable())) break;
   }
 
-  // MIN/MAX uses the subquery result's native ordering. A comparison between
-  // a string and a number can use numeric ordering instead.
-  const Item *right_expr =
-      *query_expr()->query_term()->types_iterator().begin();
-  const Item_result right_type = right_expr->result_type();
+  Item *right_expr = *query_expr()->query_term()->types_iterator().begin();
   const bool is_set_operation = query_expr()->is_set_operation();
-  // A constant expression in a single query block has the same value in every
-  // row, so the choice of ordering does not affect its minimum or maximum.
-  const bool ordering_matters = is_set_operation || !right_expr->const_item();
-  bool skip_minmax =
-      ordering_matters && ((left_expr->result_type() == STRING_RESULT) !=
-                           (right_type == STRING_RESULT));
-  if (skip_minmax && is_set_operation) {
-    // IN-to-EXISTS compares each branch's expression before the set operation
-    // converts it to the common result type. Preserve the current plan when
-    // this would change the comparison type.
-    for (Query_block *sel = query_expr()->first_query_block(); sel != nullptr;
-         sel = sel->next_query_block()) {
-      const Item *branch_expr = sel->single_visible_field();
-      if (branch_expr->result_type() != right_type ||
-          branch_expr->data_type() != right_expr->data_type()) {
-        skip_minmax = false;
-        break;
-      }
-    }
-  }
+  const bool minmax_ordering_matches =
+      subquery_type() == IN_SUBQUERY ||
+      can_use_minmax_ordering(*query_expr(), *left_expr, *right_expr);
 
   /*
     If this is an ALL/ANY single-value subquery predicate, try to rewrite
@@ -2060,8 +2125,7 @@ bool Item_in_subselect::single_value_transformer(THD *thd, Comp_creator *func,
     2. is not correlated with the outer query, and
     3. UNKNOWN results are treated as FALSE, or can never be generated, and
     4. is for a target engine that supports subqueries, and
-    5. can use native MIN/MAX ordering, or relies on set-operation type
-       conversion for its comparison.
+    5. can use native MIN/MAX ordering for its comparison.
   */
   if (!func->eqne_op() &&                                        // 1
       !query_expr()->uncacheable &&                              // 2
@@ -2069,7 +2133,7 @@ bool Item_in_subselect::single_value_transformer(THD *thd, Comp_creator *func,
        (!left_expr->is_nullable() && !subquery_is_nullable)) &&  // 3
       thd->secondary_engine_optimization() !=                    // 4
           Secondary_engine_optimization::SECONDARY &&            // 4
-      !skip_minmax) {                                            // 5
+      minmax_ordering_matches) {                                 // 5
     Query_block *select = query_expr()->first_query_block();
 
     Item_singlerow_subselect *subquery;
@@ -2175,6 +2239,36 @@ bool Item_in_subselect::single_value_transformer(THD *thd, Comp_creator *func,
 
   if (optimizer->fix_left(thd)) return true;
 
+  assert(m_in2exists_info == nullptr);
+  m_in2exists_info = new (thd->mem_root) In2exists_info{};
+  if (m_in2exists_info == nullptr) return true;
+
+  // Item_in_optimizer uses the initial dependency to cache the outcome for
+  // a NULL left operand, even if the comparison is not pushed down.
+  m_in2exists_info->dependent_before =
+      query_expr()->uncacheable & UNCACHEABLE_DEPENDENT;
+  if (!left_expr->const_item())
+    query_expr()->uncacheable |= UNCACHEABLE_DEPENDENT;
+  m_in2exists_info->dependent_after =
+      query_expr()->uncacheable & UNCACHEABLE_DEPENDENT;
+
+  if (!minmax_ordering_matches &&
+      (is_set_operation || query_expr()->first_query_block()->has_windows())) {
+    // Compare the actual output rows. With set operations, pushing the
+    // comparison into their inputs can change which rows survive and can
+    // compare values before conversion to the common output type.
+    auto *result =
+        new (thd->mem_root) Query_result_quantified_subquery(this, right_expr);
+    if (result == nullptr ||
+        result->setup_comparison(thd, m_pos, func, *optimizer->get_cache()) ||
+        query_expr()->change_query_result(thd, result, m_query_result))
+      return true;
+
+    m_query_result = result;
+    strategy = Subquery_strategy::SUBQ_QUANTIFIED_COMPARISON;
+    return false;
+  }
+
   Item_ref *const left = new Item_ref(
       &query_expr()->first_query_block()->context,
       pointer_cast<Item **>(optimizer->get_cache()), in_left_expr_name);
@@ -2184,16 +2278,6 @@ bool Item_in_subselect::single_value_transformer(THD *thd, Comp_creator *func,
     left->depended_from = query_expr()->outer_query_block();
 
   m_injected_left_expr = left;
-
-  assert(m_in2exists_info == nullptr);
-  m_in2exists_info = new (thd->mem_root) In2exists_info;
-  if (m_in2exists_info == nullptr) return true;
-  m_in2exists_info->dependent_before =
-      query_expr()->uncacheable & UNCACHEABLE_DEPENDENT;
-  if (!left_expr->const_item())
-    query_expr()->uncacheable |= UNCACHEABLE_DEPENDENT;
-  m_in2exists_info->dependent_after =
-      query_expr()->uncacheable & UNCACHEABLE_DEPENDENT;
 
   if (process_nulls() && left_expr->is_nullable() &&
       m_pushed_cond_guards == nullptr) {
