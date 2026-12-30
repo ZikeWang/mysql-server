@@ -51,6 +51,7 @@
 #include "mysql_com.h"
 #include "mysqld_error.h"
 #include "scope_guard.h"
+#include "sql-common/json_dom.h"
 #include "sql-common/my_decimal.h"
 #include "sql/check_stack.h"
 #include "sql/current_thd.h"  // current_thd
@@ -97,8 +98,6 @@
 #include "sql_string.h"
 #include "string_with_len.h"
 #include "template_utils.h"
-
-class Json_wrapper;
 
 static const enum_walk walk_options =
     enum_walk::PREFIX | enum_walk::POSTFIX | enum_walk::SUBQUERY;
@@ -165,6 +164,77 @@ static Item_bool_func *new_comparison_func(const POS &pos, Comp_creator *func,
     comp = down_cast<Item_func_comparison *>(comp)->negate_item();
   }
   return comp;
+}
+
+/**
+  Return true if `item` represents an ENUM or SET value, checking the
+  underlying Field::real_type() because Item_field::data_type() reports
+  MYSQL_TYPE_STRING for both.
+*/
+static bool is_enum_or_set_item(const Item &item) {
+  const Item *real = item.real_item();
+  if (real->type() == Item::FIELD_ITEM) {
+    const Field *field = down_cast<const Item_field *>(real)->field;
+    if (field != nullptr) {
+      const enum_field_types real_type = field->real_type();
+      return real_type == MYSQL_TYPE_ENUM || real_type == MYSQL_TYPE_SET;
+    }
+  }
+  return real->data_type() == MYSQL_TYPE_ENUM ||
+         real->data_type() == MYSQL_TYPE_SET;
+}
+
+/**
+  Check whether the native ordering of the subquery value (used by MIN/MAX
+  aggregation or Query_result_max_min_subquery) agrees with the comparison
+  ordering between `left` and `right`.
+*/
+static bool can_use_minmax_ordering(const Query_expression &query,
+                                    const Item &left, const Item &right) {
+  // Untyped dynamic parameters do not yet have a known comparison ordering.
+  if (left.data_type() == MYSQL_TYPE_INVALID ||
+      right.data_type() == MYSQL_TYPE_INVALID) {
+    return false;
+  }
+
+  // A constant in a single query block can only produce one distinct value.
+  if (!query.is_set_operation() && right.const_item()) return true;
+
+  // Native TIME order is preserved by TIME and numeric comparisons, but not
+  // by string comparisons (for example, negative or >= 100:00:00 TIME values).
+  if (right.data_type() == MYSQL_TYPE_TIME) {
+    return left.data_type() == MYSQL_TYPE_TIME ||
+           is_numeric_type(left.data_type());
+  }
+
+  // Numeric, temporal-with-date, and JSON values are compared using their
+  // own native ordering, which is preserved even when the left operand is
+  // converted to match.
+  if (right.result_type() != STRING_RESULT ||
+      !is_string_type(right.data_type()) ||
+      right.data_type() == MYSQL_TYPE_JSON) {
+    return true;
+  }
+
+  // ENUM and SET indexes are ordered by numeric index value, whereas string
+  // comparisons order them lexically.
+  if (is_enum_or_set_item(right)) {
+    return false;
+  }
+
+  // A string-typed subquery value may be compared as a number, temporal
+  // value, or JSON value, or using a different collation negotiated for the
+  // comparison.
+  if (left.result_type() != STRING_RESULT || left.is_temporal() ||
+      left.data_type() == MYSQL_TYPE_JSON) {
+    return false;
+  }
+
+  DTCollation comparison_collation = left.collation;
+  DTCollation right_collation = right.collation;
+  return !comparison_collation.aggregate(right_collation, MY_COLL_CMP_CONV) &&
+         comparison_collation.derivation != DERIVATION_NONE &&
+         comparison_collation.collation == right.collation.collation;
 }
 
 void Item_subselect::bind(Query_expression *qe) {
@@ -988,6 +1058,8 @@ class Query_result_max_min_subquery final : public Query_result_subquery {
   bool cmp_real();
   bool cmp_int();
   bool cmp_decimal();
+  bool cmp_time();
+  bool cmp_json();
   bool cmp_str();
 };
 
@@ -1021,7 +1093,12 @@ bool Query_result_max_min_subquery::send_data(
           op = &Query_result_max_min_subquery::cmp_int;
           break;
         case STRING_RESULT:
-          op = &Query_result_max_min_subquery::cmp_str;
+          if (val_item->data_type() == MYSQL_TYPE_TIME)
+            op = &Query_result_max_min_subquery::cmp_time;
+          else if (val_item->data_type() == MYSQL_TYPE_JSON)
+            op = &Query_result_max_min_subquery::cmp_json;
+          else
+            op = &Query_result_max_min_subquery::cmp_str;
           break;
         case DECIMAL_RESULT:
           op = &Query_result_max_min_subquery::cmp_decimal;
@@ -1106,6 +1183,34 @@ bool Query_result_max_min_subquery::cmp_decimal() {
     return (ignore_nulls) ? !(cache->null_value) : !(maxmin->null_value);
   return (fmax) ? (my_decimal_cmp(cvalue, mvalue) > 0)
                 : (my_decimal_cmp(cvalue, mvalue) < 0);
+}
+
+/**
+  Compare two TIME values in temporal order, including fractional seconds.
+
+  @see Query_result_max_min_subquery::cmp_real()
+*/
+bool Query_result_max_min_subquery::cmp_time() {
+  Item *maxmin = down_cast<Item_singlerow_subselect *>(item)->element_index(0);
+  const longlong val1 = cache->int_sort_key(), val2 = maxmin->int_sort_key();
+  if (current_thd->is_error()) return false;
+  if (cache->null_value || maxmin->null_value)
+    return (ignore_nulls) ? !(cache->null_value) : !(maxmin->null_value);
+  return fmax ? (val1 > val2) : (val1 < val2);
+}
+
+/**
+  Compare two JSON values in JSON order.
+
+  @see Query_result_max_min_subquery::cmp_real()
+*/
+bool Query_result_max_min_subquery::cmp_json() {
+  Item *maxmin = down_cast<Item_singlerow_subselect *>(item)->element_index(0);
+  Json_wrapper val1, val2;
+  if (cache->val_json(&val1) || maxmin->val_json(&val2)) return false;
+  if (cache->null_value || maxmin->null_value)
+    return (ignore_nulls) ? !(cache->null_value) : !(maxmin->null_value);
+  return fmax ? (val1.compare(val2) > 0) : (val1.compare(val2) < 0);
 }
 
 /**
@@ -1790,6 +1895,8 @@ bool Item_exists_subselect::is_derived_candidate(THD *thd) const {
          ROW(derived.col1,derived.col2), which would complicate code.
      10. Certain other subquery transformations, incompatible with this one,
          have not been done.
+     11. The MIN/MAX ordering agrees with the quantified comparison, and for
+         =ALL/<>ANY, distinctness is preserved under comparison conversion.
   */
   if ((subquery_type() == Item_subselect::ANY_SUBQUERY ||            //  0
        subquery_type() == Item_subselect::ALL_SUBQUERY) &&           //  0
@@ -1805,6 +1912,24 @@ bool Item_exists_subselect::is_derived_candidate(THD *thd) const {
       !(left_expr->type() == Item::SUBQUERY_ITEM &&                  //  9
         left_expr->cols() > 1) &&                                    //  9
       !thd->lex->m_subquery_to_derived_is_impossible) {              // 10
+    const Item *right_expr = inner->single_visible_field();
+    if (right_expr == nullptr ||                             // 11
+        !can_use_minmax_ordering(*query_expr(), *left_expr,  // 11
+                                 *right_expr)) {             // 11
+      return false;
+    }
+    // For =ALL/<>ANY, the derived-table rewrite relies on COUNT(DISTINCT
+    // right), which is invalid if comparison converts an exact right type to
+    // DOUBLE.
+    if (down_cast<const Item_allany_subselect *>(this)->eqne_op() &&
+        !right_expr->const_item() &&
+        (right_expr->result_type() == INT_RESULT ||
+         right_expr->result_type() == DECIMAL_RESULT ||
+         right_expr->is_temporal_with_date_and_time()) &&
+        item_cmp_type(left_expr->result_type(), right_expr->result_type()) ==
+            REAL_RESULT) {
+      return false;
+    }
     return true;
   }
 
@@ -2020,6 +2145,8 @@ bool Item_in_subselect::single_value_transformer(THD *thd, Comp_creator *func,
     assert(only_item != nullptr);
     if ((subquery_is_nullable = only_item->is_nullable())) break;
   }
+  const Item *right_expr =
+      *query_expr()->query_term()->types_iterator().begin();
   /*
     If this is an ALL/ANY single-value subquery predicate, try to rewrite
     it with a MIN/MAX subquery.
@@ -2031,14 +2158,17 @@ bool Item_in_subselect::single_value_transformer(THD *thd, Comp_creator *func,
     1. has a greater than/less than comparison operator, and
     2. is not correlated with the outer query, and
     3. UNKNOWN results are treated as FALSE, or can never be generated, and
-    4. is for a target engine that supports subqueries.
+    4. is for a target engine that supports subqueries, and
+    5. can use native MIN/MAX ordering for its comparison.
   */
   if (!func->eqne_op() &&                                        // 1
       !query_expr()->uncacheable &&                              // 2
       (ignore_unknown() ||                                       // 3
        (!left_expr->is_nullable() && !subquery_is_nullable)) &&  // 3
       thd->secondary_engine_optimization() !=                    // 4
-          Secondary_engine_optimization::SECONDARY) {            // 4
+          Secondary_engine_optimization::SECONDARY &&            // 4
+      can_use_minmax_ordering(*query_expr(), *left_expr,         // 5
+                              *right_expr)) {                    // 5
     Query_block *select = query_expr()->first_query_block();
 
     Item_singlerow_subselect *subquery;

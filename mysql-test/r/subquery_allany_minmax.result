@@ -1,0 +1,574 @@
+# Bug #119706: ALL/ANY must compare numeric strings numerically.
+CREATE TABLE t1 (a BIGINT NOT NULL);
+CREATE TABLE t2 (c VARCHAR(20));
+INSERT INTO t1 VALUES (2), (10);
+INSERT INTO t2 VALUES ('2'), ('10');
+SELECT a FROM t1 WHERE a > ALL (SELECT c FROM t2) ORDER BY a;
+a
+SELECT a FROM t1 WHERE a > ANY (SELECT c FROM t2) ORDER BY a;
+a
+10
+SELECT a FROM t1 WHERE a < ALL (SELECT c FROM t2) ORDER BY a;
+a
+SELECT a FROM t1 WHERE a <= ANY (SELECT c FROM t2) ORDER BY a;
+a
+2
+10
+SELECT a FROM t1 WHERE a > ALL (SELECT c FROM t2 UNION ALL SELECT c FROM t2)
+ORDER BY a;
+a
+# ALL with a non-nullable projection must also preserve numeric order.
+CREATE TABLE t3 (c VARCHAR(20) NOT NULL);
+INSERT INTO t3 SELECT c FROM t2;
+SELECT a, a >= ALL (SELECT c FROM t3) AS ge_all FROM t1 ORDER BY a;
+a	ge_all
+2	0
+10	1
+SELECT a, a > ALL (SELECT c FROM t3) AS gt_all FROM t1 ORDER BY a;
+a	gt_all
+2	0
+10	0
+DROP TABLE t3;
+# NULL still prevents ALL from returning TRUE.
+INSERT INTO t2 VALUES (NULL);
+SELECT a FROM t1 WHERE a > ALL (SELECT c FROM t2) ORDER BY a;
+a
+SELECT a, NULLIF(a, 10) > ALL (SELECT c FROM t2) AS gt_all
+FROM t1 ORDER BY a;
+a	gt_all
+2	0
+10	NULL
+SELECT a, NULLIF(a, 10) > ALL (SELECT c FROM t2 UNION ALL SELECT c FROM t2)
+AS gt_all FROM t1 ORDER BY a;
+a	gt_all
+2	0
+10	NULL
+# Derived-table rewrite must use the same ordering check.
+SET @saved_optimizer_switch = @@optimizer_switch;
+SET optimizer_switch = 'subquery_to_derived=on';
+SELECT a FROM t1 WHERE a > ALL (SELECT c FROM t2) ORDER BY a;
+a
+SELECT a FROM t1 WHERE a > ANY (SELECT c FROM t2) ORDER BY a;
+a
+10
+SET optimizer_switch = @saved_optimizer_switch;
+DROP TABLE t1, t2;
+# Bug #120493: TINYINT UNSIGNED <= SOME (SELECT BLOB ...).
+CREATE TABLE t1 (c1 BLOB, c2 TINYINT UNSIGNED);
+INSERT INTO t1 VALUES ('9F5VCYBCfWuHGKa0hp1e', 9), ('C6yXnu2pJz', 32);
+SELECT c2 FROM t1 WHERE c2 <= SOME (SELECT c1 FROM t1);
+c2
+9
+SELECT SUM(cnt) FROM
+(SELECT (c2 <= SOME (SELECT c1 FROM t1)) IS TRUE AS cnt FROM t1) AS d;
+SUM(cnt)
+1
+DROP TABLE t1;
+# Bug #120512: 0 >= ALL (SELECT BLOB ...).
+CREATE TABLE t1 (c1 BLOB, c2 CHAR(20));
+INSERT INTO t1 VALUES ('NJrFiLjhUYtFEcSfgzv', 'qglQYq'),
+('2O3pDJ55VAjDK', 'vVp6x1psaNxQ6wWxmmHb');
+SELECT c2 FROM t1 WHERE 0 >= ALL (SELECT c1 FROM t1);
+c2
+SELECT SUM(cnt) FROM
+(SELECT (0 >= ALL (SELECT c1 FROM t1)) IS TRUE AS cnt FROM t1) AS d;
+SUM(cnt)
+0
+DROP TABLE t1;
+# Bug #122035: INT <= ANY (SELECT CHAR ...) and NOT (... <= ANY ...).
+CREATE TABLE t1 (c INT NOT NULL);
+CREATE TABLE t2 (c1 CHAR(10) NOT NULL);
+INSERT INTO t1 VALUES (0), (1), (5), (8), (9);
+INSERT INTO t2 VALUES ('u'), ('8');
+SELECT c FROM t1 WHERE c <= ANY (SELECT c1 FROM t2) ORDER BY c;
+c
+0
+1
+5
+8
+SELECT c, c <= ANY (SELECT c1 FROM t2) AS le_any FROM t1 ORDER BY c;
+c	le_any
+0	1
+1	1
+5	1
+8	1
+9	0
+SELECT COUNT(*) FROM t1 WHERE NOT (c <= ANY (SELECT c1 FROM t2));
+COUNT(*)
+1
+DROP TABLE t1, t2;
+# Bug #122124: NOT (EXISTS(...) >= ALL (SELECT VARCHAR ...)).
+CREATE TABLE t1 (id INT NOT NULL);
+CREATE TABLE t2 (c VARCHAR(20) NOT NULL);
+INSERT INTO t1 VALUES (1), (2), (3);
+INSERT INTO t2 VALUES ('5W'), ('a');
+SELECT NOT (EXISTS (SELECT 1) >= ALL (SELECT c FROM t2)) AS scalar_res;
+scalar_res
+1
+SELECT COUNT(*) FROM t1
+WHERE NOT (EXISTS (SELECT 1) >= ALL (SELECT c FROM t2));
+COUNT(*)
+3
+SELECT COUNT(*) FROM t1 AS a JOIN t1 AS b
+ON NOT (EXISTS (SELECT 1) >= ALL (SELECT c FROM t2));
+COUNT(*)
+9
+DROP TABLE t1, t2;
+# Bug #122346: VARBINARY vs VARCHAR collation ordering.
+CREATE TABLE t1 (v VARBINARY(20));
+CREATE TABLE t2 (v VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci);
+INSERT INTO t1 VALUES ('E');
+INSERT INTO t2 VALUES ('a'), ('E');
+SELECT HEX(v) FROM t1 WHERE v < ALL (SELECT v FROM t2);
+HEX(v)
+SELECT HEX(v), v < ALL (SELECT v FROM t2) AS lt_all FROM t1;
+HEX(v)	lt_all
+45	0
+SET optimizer_switch = 'subquery_to_derived=on';
+SELECT HEX(v) FROM t1 WHERE v < ALL (SELECT v FROM t2);
+HEX(v)
+SET optimizer_switch = @saved_optimizer_switch;
+DROP TABLE t1, t2;
+# Explicit collation mismatch between two VARCHAR expressions.
+CREATE TABLE t1 (v VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin);
+CREATE TABLE t2 (v VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci);
+INSERT INTO t1 VALUES ('E');
+INSERT INTO t2 VALUES ('a'), ('E');
+SELECT v FROM t1 WHERE v < ALL (SELECT v FROM t2);
+v
+SELECT v, v < ALL (SELECT v FROM t2) AS lt_all FROM t1;
+v	lt_all
+E	0
+DROP TABLE t1, t2;
+# Derived-table =ALL/<>ANY must not lose BIGINT precision via DOUBLE.
+CREATE TABLE t1 (s VARCHAR(30) NOT NULL, d DOUBLE NOT NULL);
+CREATE TABLE t2 (b BIGINT NOT NULL);
+INSERT INTO t1 VALUES ('9007199254740992', 9007199254740992e0);
+INSERT INTO t2 VALUES (9007199254740992), (9007199254740993);
+SET optimizer_switch = 'subquery_to_derived=on';
+SELECT s, s = ALL (SELECT b FROM t2) AS eq_all,
+s <> ANY (SELECT b FROM t2) AS ne_any FROM t1;
+s	eq_all	ne_any
+9007199254740992	1	0
+SELECT d, d = ALL (SELECT b FROM t2) AS eq_all,
+d <> ANY (SELECT b FROM t2) AS ne_any FROM t1;
+d	eq_all	ne_any
+9.007199254740992e15	1	0
+SET optimizer_switch = @saved_optimizer_switch;
+SELECT s, s = ALL (SELECT b FROM t2) AS eq_all,
+s <> ANY (SELECT b FROM t2) AS ne_any FROM t1;
+s	eq_all	ne_any
+9007199254740992	1	0
+SELECT d, d = ALL (SELECT b FROM t2) AS eq_all,
+d <> ANY (SELECT b FROM t2) AS ne_any FROM t1;
+d	eq_all	ne_any
+9.007199254740992e15	1	0
+DROP TABLE t1, t2;
+# DATE comparison orders non-canonical strings chronologically.
+CREATE TABLE t1 (d DATE NOT NULL);
+CREATE TABLE t2 (v VARCHAR(20) NOT NULL);
+INSERT INTO t1 VALUES ('2024-05-01');
+INSERT INTO t2 VALUES ('2024-2-01'), ('2024-10-01');
+SELECT d FROM t1 WHERE d > ANY (SELECT v FROM t2);
+d
+2024-05-01
+SELECT d FROM t1 WHERE d < ALL (SELECT v FROM t2);
+d
+DROP TABLE t1, t2;
+# ENUM vs INT uses numeric index order, not string order.
+CREATE TABLE t1 (a INT NOT NULL);
+CREATE TABLE t2 (e ENUM('b', 'a') NOT NULL);
+INSERT INTO t1 VALUES (1), (2), (3);
+INSERT INTO t2 VALUES ('b'), ('a');
+SELECT a, a < ALL (SELECT e FROM t2) AS lt_all,
+a > ANY (SELECT e FROM t2) AS gt_any
+FROM t1 ORDER BY a;
+a	lt_all	gt_any
+1	0	0
+2	0	1
+3	0	1
+SELECT a FROM t1 WHERE a > ALL (SELECT e FROM t2) ORDER BY a;
+a
+3
+SELECT a FROM t1 WHERE a < ANY (SELECT e FROM t2) ORDER BY a;
+a
+1
+DROP TABLE t1, t2;
+# TIME ordering: negative, fractional, >= 100:00:00, NULLs, UNION ALL.
+CREATE TABLE t1 (a DECIMAL(9,2) NOT NULL);
+CREATE TABLE t2 (v TIME(2));
+INSERT INTO t1 VALUES (-130000), (-60000), (-10000);
+INSERT INTO t2 VALUES ('-12:00:00'), ('-02:00:00');
+SELECT a FROM t1 WHERE a > ALL (SELECT v FROM t2) ORDER BY a;
+a
+-10000.00
+SELECT a FROM t1 WHERE a > ANY (SELECT v FROM t2 UNION ALL SELECT v FROM t2)
+ORDER BY a;
+a
+-60000.00
+-10000.00
+DELETE FROM t1;
+DELETE FROM t2;
+INSERT INTO t1 VALUES (-60000.25);
+INSERT INTO t2 VALUES ('-06:00:00.20'), ('-06:00:00.50');
+SELECT a, a > ALL (SELECT v FROM t2) AS gt_all,
+a > ANY (SELECT v FROM t2) AS gt_any
+FROM t1;
+a	gt_all	gt_any
+-60000.25	0	1
+DELETE FROM t1;
+DELETE FROM t2;
+INSERT INTO t1 VALUES (500000);
+INSERT INTO t2 VALUES ('100:00:00'), ('20:00:00');
+SELECT a, a > ALL (SELECT v FROM t2) AS gt_all,
+a < ANY (SELECT v FROM t2) AS lt_any
+FROM t1;
+a	gt_all	lt_any
+500000.00	0	1
+# VARCHAR vs TIME uses string comparison, so skip MIN/MAX rewrite.
+CREATE TABLE t3 (v VARCHAR(20) NOT NULL);
+INSERT INTO t3 VALUES ('-06:00:00.25');
+DELETE FROM t1;
+DELETE FROM t2;
+INSERT INTO t1 VALUES (-60000.25);
+INSERT INTO t2 VALUES ('-06:00:00.20'), ('-06:00:00.50');
+SET optimizer_switch = 'subquery_to_derived=on';
+SELECT v FROM t3 WHERE v > ALL (SELECT v FROM t2);
+v
+SELECT v FROM t3 WHERE v > ANY (SELECT v FROM t2);
+v
+-06:00:00.25
+SET optimizer_switch = @saved_optimizer_switch;
+SELECT v FROM t3 WHERE v > ALL (SELECT v FROM t2);
+v
+SELECT v FROM t3 WHERE v > ANY (SELECT v FROM t2);
+v
+-06:00:00.25
+# TIME NULL handling in Query_result_max_min_subquery (NULL first & second).
+CREATE TABLE t4 (id INT PRIMARY KEY, v TIME(2));
+INSERT INTO t4 VALUES (1, NULL), (2, '-06:00:00.20');
+SELECT a, a < ALL (SELECT v FROM t4) AS lt_all,
+a > ANY (SELECT v FROM t4) AS gt_any,
+a < ANY (SELECT v FROM t4) AS lt_any,
+a > ANY (SELECT v FROM t4 UNION ALL SELECT v FROM t4) AS gt_any_u,
+a < ANY (SELECT v FROM t4 UNION ALL SELECT v FROM t4) AS lt_any_u
+FROM t1;
+a	lt_all	gt_any	lt_any	gt_any_u	lt_any_u
+-60000.25	NULL	NULL	1	NULL	1
+DELETE FROM t4;
+INSERT INTO t4 VALUES (1, '-06:00:00.20'), (2, NULL);
+SELECT a, a < ALL (SELECT v FROM t4) AS lt_all,
+a > ANY (SELECT v FROM t4) AS gt_any,
+a < ANY (SELECT v FROM t4) AS lt_any,
+a > ANY (SELECT v FROM t4 UNION ALL SELECT v FROM t4) AS gt_any_u,
+a < ANY (SELECT v FROM t4 UNION ALL SELECT v FROM t4) AS lt_any_u
+FROM t1;
+a	lt_all	gt_any	lt_any	gt_any_u	lt_any_u
+-60000.25	NULL	NULL	1	NULL	1
+DROP TABLE t1, t2, t3, t4;
+# JSON ordering in Query_result_max_min_subquery and mixed-type JSON.
+CREATE TABLE t1 (id INT PRIMARY KEY, j JSON NOT NULL);
+CREATE TABLE t2 (id INT PRIMARY KEY, j JSON);
+INSERT INTO t1 VALUES (1, '5');
+INSERT INTO t2 VALUES (1, '2'), (2, '10');
+SELECT j FROM t1 WHERE j > ALL (SELECT j FROM t2);
+j
+SELECT j FROM t1 WHERE j < ALL (SELECT j FROM t2);
+j
+SELECT j FROM t1 WHERE j > ANY (SELECT j FROM t2);
+j
+5
+SELECT j FROM t1 WHERE j > ALL (SELECT j FROM t2 UNION ALL SELECT j FROM t2);
+j
+# JSON NULL handling (NULL first & second, both ALL and ANY via UNION ALL).
+INSERT INTO t1 VALUES (2, '1'), (3, '15');
+DELETE FROM t2;
+INSERT INTO t2 VALUES (1, NULL), (2, '2'), (3, '10');
+SELECT j, j > ALL (SELECT j FROM t2) AS gt_all,
+j > ANY (SELECT j FROM t2) AS gt_any,
+j < ANY (SELECT j FROM t2) AS lt_any,
+j > ANY (SELECT j FROM t2 UNION ALL SELECT j FROM t2) AS gt_any_u,
+j < ANY (SELECT j FROM t2 UNION ALL SELECT j FROM t2) AS lt_any_u
+FROM t1 ORDER BY id;
+j	gt_all	gt_any	lt_any	gt_any_u	lt_any_u
+5	0	1	1	1	1
+1	0	NULL	1	NULL	1
+15	NULL	1	NULL	1	NULL
+DELETE FROM t2;
+INSERT INTO t2 VALUES (1, '2'), (2, NULL), (3, '10');
+SELECT j, j > ALL (SELECT j FROM t2) AS gt_all,
+j > ANY (SELECT j FROM t2) AS gt_any,
+j < ANY (SELECT j FROM t2) AS lt_any,
+j > ANY (SELECT j FROM t2 UNION ALL SELECT j FROM t2) AS gt_any_u,
+j < ANY (SELECT j FROM t2 UNION ALL SELECT j FROM t2) AS lt_any_u
+FROM t1 ORDER BY id;
+j	gt_all	gt_any	lt_any	gt_any_u	lt_any_u
+5	0	1	1	1	1
+1	0	NULL	1	NULL	1
+15	NULL	1	NULL	1	NULL
+# JSON vs VARCHAR collation/order mismatch and INT vs JSON.
+CREATE TABLE t3 (v VARCHAR(20) CHARACTER SET utf8mb4
+COLLATE utf8mb4_0900_ai_ci NOT NULL);
+CREATE TABLE t4 (i INT NOT NULL);
+CREATE TABLE t5 (j JSON NOT NULL);
+INSERT INTO t3 VALUES ('a'), ('E');
+INSERT INTO t4 VALUES (5), (11);
+INSERT INTO t5 VALUES ('"E"');
+SELECT j FROM t5 WHERE j < ALL (SELECT v FROM t3);
+j
+SELECT j FROM t5 WHERE j < ANY (SELECT v FROM t3);
+j
+"E"
+SELECT i FROM t4 WHERE i > ALL (SELECT j FROM t2 WHERE j IS NOT NULL) ORDER BY i;
+i
+11
+SELECT i FROM t4 WHERE i > ANY (SELECT j FROM t2) ORDER BY i;
+i
+5
+11
+SELECT i FROM t4 WHERE i > ALL (SELECT j FROM t2) ORDER BY i;
+i
+DROP TABLE t1, t2, t3, t4, t5;
+# Prepared statements with dynamic parameter bound to VARCHAR and INT.
+CREATE TABLE t0 (a INT NOT NULL);
+CREATE TABLE t1 (c VARCHAR(20) NOT NULL);
+INSERT INTO t0 VALUES (1);
+INSERT INTO t1 VALUES ('2'), ('10');
+SET @i = 5, @s = '5';
+PREPARE stmt1 FROM 'SELECT ? > ALL (SELECT c FROM t1) AS gt_all,
+                           ? > ANY (SELECT c FROM t1) AS gt_any';
+EXECUTE stmt1 USING @s, @s;
+gt_all	gt_any
+1	1
+EXECUTE stmt1 USING @i, @i;
+gt_all	gt_any
+0	1
+DEALLOCATE PREPARE stmt1;
+PREPARE stmt2 FROM 'SELECT ? > ALL (SELECT c FROM t1) AS gt_all,
+                           ? > ANY (SELECT c FROM t1) AS gt_any';
+EXECUTE stmt2 USING @i, @i;
+gt_all	gt_any
+0	1
+DEALLOCATE PREPARE stmt2;
+SET optimizer_switch = 'subquery_to_derived=on';
+PREPARE stmt3 FROM 'SELECT a FROM t0 WHERE ? > ALL (SELECT c FROM t1)';
+EXECUTE stmt3 USING @s;
+a
+1
+EXECUTE stmt3 USING @i;
+a
+DEALLOCATE PREPARE stmt3;
+SET optimizer_switch = @saved_optimizer_switch;
+DROP TABLE t0, t1;
+# Indexed ENUM/SET vs VARCHAR must compare lexically, not by index order.
+CREATE TABLE t1 (s VARCHAR(10) NOT NULL);
+CREATE TABLE t2 (e ENUM('b', 'a') NOT NULL, KEY(e));
+INSERT INTO t1 VALUES ('a'), ('b');
+INSERT INTO t2 VALUES ('b'), ('a');
+SELECT s FROM t1 WHERE s < ALL (SELECT e FROM t2) ORDER BY s;
+s
+SELECT s FROM t1 WHERE s <= ALL (SELECT e FROM t2) ORDER BY s;
+s
+a
+SET optimizer_switch = 'subquery_to_derived=on';
+SELECT s FROM t1 WHERE s < ALL (SELECT e FROM t2) ORDER BY s;
+s
+SELECT s FROM t1 WHERE s <= ALL (SELECT e FROM t2) ORDER BY s;
+s
+a
+SET optimizer_switch = @saved_optimizer_switch;
+DROP TABLE t2;
+CREATE TABLE t2 (e SET('b', 'a') NOT NULL, KEY(e));
+INSERT INTO t2 VALUES ('b'), ('a');
+SELECT s FROM t1 WHERE s < ALL (SELECT e FROM t2) ORDER BY s;
+s
+SELECT s FROM t1 WHERE s <= ALL (SELECT e FROM t2) ORDER BY s;
+s
+a
+SET optimizer_switch = 'subquery_to_derived=on';
+SELECT s FROM t1 WHERE s < ALL (SELECT e FROM t2) ORDER BY s;
+s
+SELECT s FROM t1 WHERE s <= ALL (SELECT e FROM t2) ORDER BY s;
+s
+a
+SET optimizer_switch = @saved_optimizer_switch;
+DROP TABLE t1, t2;
+# TIME (left) vs VARCHAR (right) uses string comparison.
+CREATE TABLE t1 (tm TIME(2) NOT NULL);
+CREATE TABLE t2 (v VARCHAR(20) NOT NULL);
+INSERT INTO t1 VALUES ('-06:00:00.25');
+INSERT INTO t2 VALUES ('-06:00:00.20'), ('-06:00:00.50');
+SELECT tm FROM t1 WHERE tm > ALL (SELECT v FROM t2);
+tm
+SELECT tm FROM t1 WHERE tm > ANY (SELECT v FROM t2);
+tm
+-06:00:00.25
+SET optimizer_switch = 'subquery_to_derived=on';
+SELECT tm FROM t1 WHERE tm > ALL (SELECT v FROM t2);
+tm
+SELECT tm FROM t1 WHERE tm > ANY (SELECT v FROM t2);
+tm
+-06:00:00.25
+SET optimizer_switch = @saved_optimizer_switch;
+DROP TABLE t1, t2;
+# Correlated ALL/ANY with subquery_to_derived=on (GROUP BY decorrelation).
+CREATE TABLE t1 (id INT NOT NULL, a BIGINT NOT NULL);
+CREATE TABLE t2 (id INT NOT NULL, c VARCHAR(20) NOT NULL);
+INSERT INTO t1 VALUES (1, 5), (2, 15);
+INSERT INTO t2 VALUES (1, '2'), (1, '10'), (2, '2'), (2, '10');
+SELECT id, a FROM t1 WHERE a > ALL (SELECT c FROM t2 WHERE t2.id = t1.id)
+ORDER BY id;
+id	a
+2	15
+SET optimizer_switch = 'subquery_to_derived=on';
+SELECT id, a FROM t1 WHERE a > ALL (SELECT c FROM t2 WHERE t2.id = t1.id)
+ORDER BY id;
+id	a
+2	15
+SET optimizer_switch = @saved_optimizer_switch;
+DROP TABLE t1, t2;
+# Derived-table =ALL/<>ANY must not lose DATETIME(6) precision via DOUBLE.
+CREATE TABLE t1 (d DOUBLE NOT NULL);
+CREATE TABLE t2 (dt DATETIME(6) NOT NULL);
+INSERT INTO t1 VALUES (20240101000000e0);
+INSERT INTO t2 VALUES ('2024-01-01 00:00:00.000001'),
+('2024-01-01 00:00:00.000002');
+SELECT d = ALL (SELECT dt FROM t2) AS eq_all,
+d <> ANY (SELECT dt FROM t2) AS ne_any FROM t1;
+eq_all	ne_any
+1	0
+SET optimizer_switch = 'subquery_to_derived=on';
+SELECT d = ALL (SELECT dt FROM t2) AS eq_all,
+d <> ANY (SELECT dt FROM t2) AS ne_any FROM t1;
+eq_all	ne_any
+1	0
+SET optimizer_switch = @saved_optimizer_switch;
+DROP TABLE t1, t2;
+# Set operations (VALUES ROW, UNION), hidden GROUP BY, and
+# streaming SELECT NULL UNION ALL SELECT time/json.
+CREATE TABLE t1 (a BIGINT NOT NULL);
+CREATE TABLE t2 (b INT NOT NULL, c VARCHAR(20) NOT NULL);
+INSERT INTO t1 VALUES (2), (5), (10), (11);
+INSERT INTO t2 VALUES (1, '2'), (2, '10');
+SELECT a FROM t1 WHERE a > ALL (VALUES ROW('2'), ROW('10')) ORDER BY a;
+a
+11
+SELECT a FROM t1 WHERE a > ANY (VALUES ROW('2'), ROW('10')) ORDER BY a;
+a
+5
+10
+11
+SELECT a FROM t1 WHERE a > ALL (SELECT c FROM t2 UNION SELECT c FROM t2)
+ORDER BY a;
+a
+11
+SELECT a FROM t1 WHERE a > ALL (SELECT c FROM t2 GROUP BY b, c) ORDER BY a;
+a
+11
+DROP TABLE t1, t2;
+CREATE TABLE t1 (a DECIMAL(9,2) NOT NULL);
+CREATE TABLE t_time (v TIME(2));
+INSERT INTO t1 VALUES (-60000);
+INSERT INTO t_time VALUES ('-12:00:00'), ('-02:00:00');
+SELECT a FROM t1 WHERE a > ANY (SELECT NULL UNION ALL SELECT v FROM t_time);
+a
+-60000.00
+SELECT a FROM t1 WHERE a > ALL (SELECT NULL UNION ALL SELECT v FROM t_time);
+a
+DROP TABLE t1, t_time;
+CREATE TABLE t1_j (j JSON NOT NULL);
+CREATE TABLE t_json (j JSON);
+INSERT INTO t1_j VALUES ('5');
+INSERT INTO t_json VALUES ('2'), ('10');
+SELECT j FROM t1_j WHERE j > ANY (SELECT NULL UNION ALL SELECT j FROM t_json);
+j
+5
+SELECT j FROM t1_j WHERE j > ALL (SELECT NULL UNION ALL SELECT j FROM t_json);
+j
+DROP TABLE t1_j, t_json;
+# Charset mismatch: utf8mb4_0900_ai_ci (NO PAD) vs latin1_swedish_ci (PAD SPACE).
+CREATE TABLE t1 (v VARCHAR(20) CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci);
+CREATE TABLE t2 (v VARCHAR(20) CHARSET latin1 COLLATE latin1_swedish_ci);
+INSERT INTO t1 VALUES ('a ');
+INSERT INTO t2 VALUES ('a'), ('b');
+SELECT CONCAT('[', v, ']') AS v FROM t1 WHERE v > ALL (SELECT v FROM t2);
+v
+SELECT CONCAT('[', v, ']') AS v FROM t1 WHERE v < ALL (SELECT v FROM t2);
+v
+SELECT CONCAT('[', v, ']') AS v FROM t1 WHERE v = ANY (SELECT v FROM t2);
+v
+SELECT CONCAT('[', v, ']') AS v FROM t1 WHERE v > ANY (SELECT v FROM t2);
+v
+[a ]
+SELECT CONCAT('[', v, ']') AS v FROM t1 WHERE v < ANY (SELECT v FROM t2);
+v
+[a ]
+DROP TABLE t1, t2;
+# JSON with subquery_to_derived=on.
+CREATE TABLE t1 (id INT PRIMARY KEY, j JSON NOT NULL);
+CREATE TABLE t2 (j JSON NOT NULL);
+INSERT INTO t1 VALUES (1, '2'), (2, '5'), (3, '10'), (4, '15');
+INSERT INTO t2 VALUES ('2'), ('10');
+SET optimizer_switch = 'subquery_to_derived=on';
+SELECT j FROM t1 WHERE j > ALL (SELECT j FROM t2) ORDER BY id;
+j
+15
+SELECT j FROM t1 WHERE j > ANY (SELECT j FROM t2) ORDER BY id;
+j
+5
+10
+15
+SELECT j FROM t1 WHERE j = ALL (SELECT j FROM t2) ORDER BY id;
+j
+SET optimizer_switch = @saved_optimizer_switch;
+DROP TABLE t1, t2;
+# View and stored procedure with INT vs VARCHAR parameters.
+CREATE TABLE t1 (a BIGINT NOT NULL);
+CREATE TABLE t2 (c VARCHAR(20) NOT NULL);
+INSERT INTO t1 VALUES (2), (5), (10), (11);
+INSERT INTO t2 VALUES ('2'), ('10');
+CREATE VIEW v_allany AS
+SELECT a FROM t1 WHERE a > ALL (SELECT c FROM t2);
+SHOW CREATE VIEW v_allany;
+View	Create View	character_set_client	collation_connection
+v_allany	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v_allany` AS select `t1`.`a` AS `a` from `t1` where `t1`.`a` > all (select `t2`.`c` from `t2`)	utf8mb4	utf8mb4_0900_ai_ci
+SELECT * FROM v_allany ORDER BY a;
+a
+11
+DROP VIEW v_allany;
+CREATE PROCEDURE p_allany(IN p_i INT, IN p_s VARCHAR(20))
+BEGIN
+SELECT p_i > ALL (SELECT c FROM t2) AS int_gt_all,
+p_s > ALL (SELECT c FROM t2) AS str_gt_all;
+END//
+CALL p_allany(5, '5');
+int_gt_all	str_gt_all
+0	1
+DROP PROCEDURE p_allany;
+DROP TABLE t1, t2;
+# Compatible types still use the MIN/MAX rewrite.
+CREATE TABLE t1 (a INT NOT NULL, s VARCHAR(20) NOT NULL);
+CREATE TABLE t2 (b INT NOT NULL, c VARCHAR(20) NOT NULL);
+INSERT INTO t1 VALUES (2, '2'), (10, '10');
+INSERT INTO t2 VALUES (2, '2'), (10, '10');
+EXPLAIN FORMAT=TREE SELECT a FROM t1 WHERE a > ALL (SELECT b FROM t2);
+EXPLAIN
+-> Filter: <not>((t1.a <= (select #2)))  (...)
+    -> Table scan on t1  (...)
+    -> Select #2 (subquery in condition; run only once)
+        -> Aggregate: max(t2.b)  (...)
+            -> Table scan on t2  (...)
+
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`a` AS `a` from `test`.`t1` where <not>((`test`.`t1`.`a` <= (/* select#2 */ select max(`test`.`t2`.`b`) from `test`.`t2`)))
+EXPLAIN FORMAT=TREE SELECT s FROM t1 WHERE s > ALL (SELECT c FROM t2);
+EXPLAIN
+-> Filter: <not>((t1.s <= (select #2)))  (...)
+    -> Table scan on t1  (...)
+    -> Select #2 (subquery in condition; run only once)
+        -> Aggregate: max(t2.c)  (...)
+            -> Table scan on t2  (...)
+
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`s` AS `s` from `test`.`t1` where <not>((`test`.`t1`.`s` <= (/* select#2 */ select max(`test`.`t2`.`c`) from `test`.`t2`)))
+DROP TABLE t1, t2;
